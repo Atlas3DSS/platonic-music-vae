@@ -1,0 +1,72 @@
+from __future__ import annotations
+import numpy as np
+
+
+def htk_mel_filterbank(sr: int = 48000, n_fft: int = 2048, n_mels: int = 128) -> np.ndarray:
+    m_pts = np.linspace(2595.0 * np.log10(1.0 + 20.0 / 700.0), 2595.0 * np.log10(1.0 + (sr / 2.0) / 700.0), n_mels + 2)
+    hz_pts = 700.0 * (10.0 ** (m_pts / 2595.0) - 1.0)
+    bins = np.floor((n_fft + 1) * hz_pts / sr).astype(int)
+    fb = np.zeros((n_mels, n_fft // 2 + 1), dtype=np.float32)
+    for m in range(1, n_mels + 1):
+        fl, fc, fr = bins[m - 1], bins[m], bins[m + 1]
+        for k in range(fl, fc):
+            if fc > fl:
+                fb[m - 1, k] = (k - fl) / float(fc - fl)
+        for k in range(fc, fr):
+            if fr > fc:
+                fb[m - 1, k] = (fr - k) / float(fr - fc)
+        if fb[m - 1].sum() > 0:
+            fb[m - 1] /= fb[m - 1].sum()
+    return fb
+
+
+def so4_ohc_master(waveform: np.ndarray, ceiling_db: float = -3.5) -> np.ndarray:
+    x = np.asarray(waveform, dtype=np.float32)
+    rms = np.sqrt(np.mean(x ** 2, axis=-1, keepdims=True) + 1e-8)
+    g = 1.0 / np.power(1.0 + (rms / 0.25) ** 2, 0.25)
+    ceil = float(10.0 ** (ceiling_db / 20.0))
+    return (ceil * np.tanh((x * g * 1.4) / ceil)).astype(np.float32)
+
+
+def encode_audio_latent(waveform: np.ndarray, sr: int = 48000, n_fft: int = 2048, hop: int = 512, n_mels: int = 128) -> dict:
+    x = np.asarray(waveform, dtype=np.float32)
+    if x.ndim == 3:
+        sig = x[0, 0]
+    elif x.ndim == 2:
+        sig = x[0]
+    else:
+        sig = x
+    win = np.hanning(n_fft).astype(np.float32)
+    n_frames = max(1, 1 + (max(len(sig), n_fft) - n_fft + hop - 1) // hop)
+    padded = np.pad(sig, (0, max(0, (n_frames - 1) * hop + n_fft - len(sig))))
+    frames = np.stack([padded[i * hop : i * hop + n_fft] * win for i in range(n_frames)], axis=-1)
+    stft = np.fft.rfft(frames, axis=0)
+    fb = htk_mel_filterbank(sr, n_fft, n_mels)
+    mel = np.log(np.maximum(fb @ np.abs(stft), 1e-6)).astype(np.float32)
+    return {
+        "samples": mel[None, :, :],
+        "phase": np.angle(stft)[None, :, :].astype(np.float32),
+        "sample_rate": sr,
+        "orig_len": int(len(sig)),
+    }
+
+
+def decode_audio_latent(latent: dict, n_fft: int = 2048, hop: int = 512) -> dict:
+    sr = int(latent.get("sample_rate", 48000))
+    mel = np.exp(np.asarray(latent["samples"][0], dtype=np.float32))
+    fb = htk_mel_filterbank(sr, n_fft, mel.shape[0])
+    mag = np.maximum(np.linalg.pinv(fb) @ mel, 0.0)
+    phase = np.asarray(latent["phase"][0], dtype=np.float32) if "phase" in latent else np.zeros_like(mag)
+    frames = np.fft.irfft(mag * np.exp(1j * phase), n=n_fft, axis=0)
+    win = np.hanning(n_fft).astype(np.float32)
+    n_frames = frames.shape[1]
+    out_len = (n_frames - 1) * hop + n_fft
+    y = np.zeros(out_len, dtype=np.float32)
+    wsum = np.zeros(out_len, dtype=np.float32)
+    for i in range(n_frames):
+        y[i * hop : i * hop + n_fft] += frames[:, i] * win
+        wsum[i * hop : i * hop + n_fft] += win ** 2
+    y /= np.maximum(wsum, 1e-6)
+    orig_len = int(latent.get("orig_len", len(y)))
+    y = so4_ohc_master(y[:orig_len])
+    return {"waveform": y[None, None, :], "sample_rate": sr}
