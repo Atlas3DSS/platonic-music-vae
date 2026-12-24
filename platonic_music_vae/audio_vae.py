@@ -1,12 +1,11 @@
 from __future__ import annotations
+from functools import lru_cache
 import numpy as np
 
 
-def htk_mel_filterbank(sr: int = 48000, n_fft: int = 2048, n_mels: int = 128) -> np.ndarray:
-    """Build a 128-bin triangular HTK-Mel filterbank matrix of shape [n_mels, n_fft // 2 + 1].
-
-    Note: mapping 1025 STFT magnitude bins -> 128 Mel bins is rank-deficient and lossy.
-    """
+@lru_cache(maxsize=16)
+def _cached_htk_mel_lut(sr: int, n_fft: int, n_mels: int) -> tuple[np.ndarray, np.ndarray]:
+    """T1 cached immutable (HTK-Mel filterbank, Moore-Penrose pseudoinverse) LUT."""
     m_pts = np.linspace(2595.0 * np.log10(1.0 + 20.0 / 700.0), 2595.0 * np.log10(1.0 + (sr / 2.0) / 700.0), n_mels + 2)
     hz_pts = 700.0 * (10.0 ** (m_pts / 2595.0) - 1.0)
     bins = np.floor((n_fft + 1) * hz_pts / sr).astype(int)
@@ -21,7 +20,29 @@ def htk_mel_filterbank(sr: int = 48000, n_fft: int = 2048, n_mels: int = 128) ->
                 fb[m - 1, k] = (fr - k) / float(fr - fc)
         if fb[m - 1].sum() > 0:
             fb[m - 1] /= fb[m - 1].sum()
-    return fb
+    pinv_fb = np.linalg.pinv(fb)
+    fb.setflags(write=False)
+    pinv_fb.setflags(write=False)
+    return fb, pinv_fb
+
+
+@lru_cache(maxsize=16)
+def _cached_hann_window(n_fft: int) -> tuple[np.ndarray, np.ndarray]:
+    """T1 cached immutable (Hann window, squared Hann window) LUT."""
+    win = np.hanning(n_fft).astype(np.float32)
+    win2 = (win ** 2).astype(np.float32)
+    win.setflags(write=False)
+    win2.setflags(write=False)
+    return win, win2
+
+
+def htk_mel_filterbank(sr: int = 48000, n_fft: int = 2048, n_mels: int = 128) -> np.ndarray:
+    """Build a 128-bin triangular HTK-Mel filterbank matrix of shape [n_mels, n_fft // 2 + 1].
+
+    Note: mapping 1025 STFT magnitude bins -> 128 Mel bins is rank-deficient and lossy.
+    """
+    fb, _ = _cached_htk_mel_lut(int(sr), int(n_fft), int(n_mels))
+    return fb.copy()
 
 
 def rms_tanh_soft_limiter(waveform: np.ndarray, ceiling_db: float = -3.5) -> np.ndarray:
@@ -50,12 +71,12 @@ def encode_audio_latent(waveform: np.ndarray, sr: int = 48000, n_fft: int = 2048
         sig = x[0]
     else:
         sig = x
-    win = np.hanning(n_fft).astype(np.float32)
+    win, _ = _cached_hann_window(int(n_fft))
     n_frames = max(1, 1 + (max(len(sig), n_fft) - n_fft + hop - 1) // hop)
     padded = np.pad(sig, (0, max(0, (n_frames - 1) * hop + n_fft - len(sig))))
-    frames = np.stack([padded[i * hop : i * hop + n_fft] * win for i in range(n_frames)], axis=-1)
+    frames = np.lib.stride_tricks.sliding_window_view(padded, n_fft)[::hop][:n_frames].T * win[:, None]
     stft = np.fft.rfft(frames, axis=0)
-    fb = htk_mel_filterbank(sr, n_fft, n_mels)
+    fb, _ = _cached_htk_mel_lut(int(sr), int(n_fft), int(n_mels))
     mel = np.log(np.maximum(fb @ np.abs(stft), 1e-6)).astype(np.float32)
     samples = mel[None, :, :]
     phase = np.angle(stft)[None, :, :].astype(np.float32)
@@ -77,18 +98,18 @@ def decode_audio_latent(latent: dict, n_fft: int = 2048, hop: int = 512) -> dict
     """
     sr = int(latent.get("sample_rate", 48000))
     mel = np.exp(np.asarray(latent["samples"][0], dtype=np.float32))
-    fb = htk_mel_filterbank(sr, n_fft, mel.shape[0])
-    mag = np.maximum(np.linalg.pinv(fb) @ mel, 0.0)
+    _, pinv_fb = _cached_htk_mel_lut(sr, int(n_fft), int(mel.shape[0]))
+    mag = np.maximum(pinv_fb @ mel, 0.0)
     phase = np.asarray(latent["phase"][0], dtype=np.float32) if "phase" in latent else np.zeros_like(mag)
     frames = np.fft.irfft(mag * np.exp(1j * phase), n=n_fft, axis=0)
-    win = np.hanning(n_fft).astype(np.float32)
+    win, win2 = _cached_hann_window(int(n_fft))
     n_frames = frames.shape[1]
     out_len = (n_frames - 1) * hop + n_fft
     y = np.zeros(out_len, dtype=np.float32)
     wsum = np.zeros(out_len, dtype=np.float32)
     for i in range(n_frames):
         y[i * hop : i * hop + n_fft] += frames[:, i] * win
-        wsum[i * hop : i * hop + n_fft] += win ** 2
+        wsum[i * hop : i * hop + n_fft] += win2
     y /= np.maximum(wsum, 1e-6)
     orig_len = int(latent.get("orig_len", len(y)))
     y = rms_tanh_soft_limiter(y[:orig_len])

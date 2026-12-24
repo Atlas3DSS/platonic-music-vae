@@ -1,0 +1,113 @@
+{
+  "schema": "atlas_phase2_substrate_decomposition/v1",
+  "repo": "platonic-music-vae",
+  "phase": "phase2_atomic_substrate_decomposition",
+  "transition": "t1->t2",
+  "t1_commit_sha": "acb088d",
+  "status": "DECOMPOSED_PUSHED_DOWN",
+  "note": "Pushed repeated per-call HTK-Mel filterbank construction, 128x1025 Moore-Penrose SVD pseudoinverse, and Hann window creation from T2 runtime compute down to T1 immutable LRU-cached LUTs, plus zero-copy sliding_window_view framing.",
+  "certifies_zero_unknowns": false,
+  "hardware_and_runtime": {
+    "os": "Linux",
+    "python": "python3 (CPU)",
+    "dependencies": [
+      "numpy",
+      "python_stdlib"
+    ],
+    "gpu_required": false
+  },
+  "tier_summary": {
+    "T0_VL_EXACT": [],
+    "T1_NGRAM_LUT": [
+      "platonic_music_vae/audio_vae.py:_cached_htk_mel_lut",
+      "platonic_music_vae/audio_vae.py:_cached_hann_window",
+      "platonic_music_vae/audio_vae.py:htk_mel_filterbank"
+    ],
+    "T2_LOW_LEVEL_KERNEL": [
+      "platonic_music_vae/__init__.py",
+      "platonic_music_vae/audio_vae.py:rms_tanh_soft_limiter",
+      "platonic_music_vae/audio_vae.py:encode_audio_latent",
+      "platonic_music_vae/audio_vae.py:decode_audio_latent",
+      "tests/test_platonic_music_vae.py:TestPlatonicMusicVAE"
+    ],
+    "T3_MINIMAL_NEURAL_RESIDUAL": []
+  },
+  "modules": [
+    {
+      "path": "platonic_music_vae/__init__.py",
+      "tier": "T2_LOW_LEVEL_KERNEL",
+      "substrate": "Pure Python stdlib package exports",
+      "functions": []
+    },
+    {
+      "path": "platonic_music_vae/audio_vae.py",
+      "tier": "T2_LOW_LEVEL_KERNEL",
+      "substrate": "T1 immutable HTK-Mel/pinv/Hann LUTs + T2 NumPy FFT STFT/iSTFT and soft limiter",
+      "functions": [
+        {
+          "name": "_cached_htk_mel_lut",
+          "tier": "T1_NGRAM_LUT",
+          "action": "PUSHED_DOWN_T2_TO_T1",
+          "change": "Memoizes read-only (fb, np.linalg.pinv(fb)) keyed by (sr, n_fft, n_mels), eliminating repeated O(M^2*K) SVD per decode call"
+        },
+        {
+          "name": "_cached_hann_window",
+          "tier": "T1_NGRAM_LUT",
+          "action": "PUSHED_DOWN_T2_TO_T1",
+          "change": "Memoizes read-only (win, win^2) keyed by n_fft"
+        },
+        {
+          "name": "htk_mel_filterbank",
+          "tier": "T1_NGRAM_LUT",
+          "action": "PUSHED_DOWN_T2_TO_T1",
+          "change": "Returns mutable copy from _cached_htk_mel_lut",
+          "parity": "bit_exact=true"
+        },
+        {
+          "name": "rms_tanh_soft_limiter",
+          "tier": "T2_LOW_LEVEL_KERNEL",
+          "action": "ALREADY_MINIMAL_ATOMIC",
+          "kill_predicate": "Reject if any output sample has |x| >= 0.995"
+        },
+        {
+          "name": "encode_audio_latent",
+          "tier": "T2_LOW_LEVEL_KERNEL",
+          "action": "PUSHED_DOWN_ZERO_COPY_FRAMING",
+          "change": "Replaced Python list-comprehension + np.stack framing with np.lib.stride_tricks.sliding_window_view and T1 cached LUTs",
+          "parity": "waveform_max_abs_diff=0.0"
+        },
+        {
+          "name": "decode_audio_latent",
+          "tier": "T2_LOW_LEVEL_KERNEL",
+          "action": "PUSHED_DOWN_T2_TO_T1_LUT",
+          "change": "Reuses T1 cached pinv(fb) and Hann^2 window instead of recomputing 128x1025 SVD per call",
+          "parity": "waveform_max_abs_diff=0.0 (0-ULP bit-exact)",
+          "measured_delta": {
+            "workload": "1.0s 48kHz mono sine encode+decode (5 reps CPU, warm T1 LUT)",
+            "t1_ms": 16.546,
+            "t2_ms": 6.7,
+            "speedup_x": 2.469,
+            "lut_ram_bytes_default_48k": 1057792
+          },
+          "kill_predicate": "Reject if waveform_max_abs_diff > 0.0 or clipped_samples > 0 or lossy spec_rel_l2 leaves (0.05, 0.50)"
+        }
+      ]
+    },
+    {
+      "path": "tests/test_platonic_music_vae.py",
+      "tier": "T2_LOW_LEVEL_KERNEL",
+      "substrate": "Pure stdlib unittest + NumPy offline verifier suite",
+      "functions": [
+        {
+          "name": "TestPlatonicMusicVAE",
+          "tier": "T2_LOW_LEVEL_KERNEL",
+          "action": "VERIFIER_UNCHANGED"
+        }
+      ]
+    }
+  ],
+  "limitations_and_unknowns": [
+    "Warm-cache speedup applies after the first call per (sr, n_fft, n_mels) triple; first cold call still computes pinv(fb) once and holds ~1.06 MB in LRU cache (bounded to maxsize=16).",
+    "Decoder remains non-learned and lossy by design due to rank-128 HTK-Mel projection; full phase tensor still dominates latent byte size."
+  ]
+}
