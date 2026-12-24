@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "platonic-music-vae"
 version = "0.1.0"
-description = "Stage 5 atomic Music Generator & ComfyUI 0.45.0 Audio-VAE bridge (Composer's Logic SO(4) OHC + 48 kHz HTK-Mel DCAE)"
+description = "Stage 5 atomic non-learned 48 kHz STFT/HTK-Mel ComfyUI Audio-Latent breadboard and scalar RMS + tanh soft limiter"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"

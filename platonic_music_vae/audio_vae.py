@@ -3,6 +3,10 @@ import numpy as np
 
 
 def htk_mel_filterbank(sr: int = 48000, n_fft: int = 2048, n_mels: int = 128) -> np.ndarray:
+    """Build a 128-bin triangular HTK-Mel filterbank matrix of shape [n_mels, n_fft // 2 + 1].
+
+    Note: mapping 1025 STFT magnitude bins -> 128 Mel bins is rank-deficient and lossy.
+    """
     m_pts = np.linspace(2595.0 * np.log10(1.0 + 20.0 / 700.0), 2595.0 * np.log10(1.0 + (sr / 2.0) / 700.0), n_mels + 2)
     hz_pts = 700.0 * (10.0 ** (m_pts / 2595.0) - 1.0)
     bins = np.floor((n_fft + 1) * hz_pts / sr).astype(int)
@@ -20,7 +24,11 @@ def htk_mel_filterbank(sr: int = 48000, n_fft: int = 2048, n_mels: int = 128) ->
     return fb
 
 
-def so4_ohc_master(waveform: np.ndarray, ceiling_db: float = -3.5) -> np.ndarray:
+def rms_tanh_soft_limiter(waveform: np.ndarray, ceiling_db: float = -3.5) -> np.ndarray:
+    """Scalar RMS gain compressor `(1 + (rms / 0.25)^2)^(-0.25)` plus `tanh` soft clipper.
+
+    Bounds peak magnitude strictly below `10^(ceiling_db / 20)` (default `-3.5 dBFS`, ~0.6683).
+    """
     x = np.asarray(waveform, dtype=np.float32)
     rms = np.sqrt(np.mean(x ** 2, axis=-1, keepdims=True) + 1e-8)
     g = 1.0 / np.power(1.0 + (rms / 0.25) ** 2, 0.25)
@@ -29,6 +37,12 @@ def so4_ohc_master(waveform: np.ndarray, ceiling_db: float = -3.5) -> np.ndarray
 
 
 def encode_audio_latent(waveform: np.ndarray, sr: int = 48000, n_fft: int = 2048, hop: int = 512, n_mels: int = 128) -> dict:
+    """Non-learned deterministic STFT + 128-bin HTK-Mel breadboard encoder.
+
+    Stores BOTH log-Mel `samples` (`[1, n_mels, T]` float32) AND the full unquantized STFT
+    `phase` tensor (`[1, n_fft // 2 + 1, T]` float32). Because full phase is retained, total
+    latent byte size is ~2.23x LARGER than the raw float32 input PCM (zero net compression).
+    """
     x = np.asarray(waveform, dtype=np.float32)
     if x.ndim == 3:
         sig = x[0, 0]
@@ -43,15 +57,24 @@ def encode_audio_latent(waveform: np.ndarray, sr: int = 48000, n_fft: int = 2048
     stft = np.fft.rfft(frames, axis=0)
     fb = htk_mel_filterbank(sr, n_fft, n_mels)
     mel = np.log(np.maximum(fb @ np.abs(stft), 1e-6)).astype(np.float32)
+    samples = mel[None, :, :]
+    phase = np.angle(stft)[None, :, :].astype(np.float32)
     return {
-        "samples": mel[None, :, :],
-        "phase": np.angle(stft)[None, :, :].astype(np.float32),
+        "samples": samples,
+        "phase": phase,
         "sample_rate": sr,
         "orig_len": int(len(sig)),
+        "samples_bytes": int(samples.nbytes),
+        "phase_bytes": int(phase.nbytes),
+        "total_latent_bytes": int(samples.nbytes + phase.nbytes),
+        "certifies_zero_unknowns": False,
     }
 
 
 def decode_audio_latent(latent: dict, n_fft: int = 2048, hop: int = 512) -> dict:
+    """Non-learned deterministic decoder using lossy rank-128 Moore-Penrose pseudoinverse
+    (`np.linalg.pinv`) on HTK-Mel magnitudes, overlap-add iSTFT, and `rms_tanh_soft_limiter`.
+    """
     sr = int(latent.get("sample_rate", 48000))
     mel = np.exp(np.asarray(latent["samples"][0], dtype=np.float32))
     fb = htk_mel_filterbank(sr, n_fft, mel.shape[0])
@@ -68,5 +91,5 @@ def decode_audio_latent(latent: dict, n_fft: int = 2048, hop: int = 512) -> dict
         wsum[i * hop : i * hop + n_fft] += win ** 2
     y /= np.maximum(wsum, 1e-6)
     orig_len = int(latent.get("orig_len", len(y)))
-    y = so4_ohc_master(y[:orig_len])
+    y = rms_tanh_soft_limiter(y[:orig_len])
     return {"waveform": y[None, None, :], "sample_rate": sr}
